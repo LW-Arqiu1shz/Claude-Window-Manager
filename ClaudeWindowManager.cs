@@ -20,14 +20,14 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyCompany("Claude & Arqiu-owo")]
 [assembly: System.Reflection.AssemblyCopyright("Claude & Arqiu-owo")]
 [assembly: System.Reflection.AssemblyProduct("Claude Window Manager")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.1.0")]
 
 namespace ClaudeWindowManager
 {
     static class Program
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.1";
         public const string AppName = "小克窗口管理器";
 
         [STAThread]
@@ -48,9 +48,18 @@ namespace ClaudeWindowManager
             if (makeIcon != null) { Logo.WriteIco(makeIcon); return; }
             if (dump != null) { WindowScanner.Dump(dump); return; }
 
+            // 设了「管理员身份运行」但现在不是管理员：换成管理员身份重新启动（弹 UAC）。
+            // 用户在 UAC 里点了「否」就照常以普通身份运行。
+            if (TrayApp.RunAsAdminSetting && !IsAdmin && TryStartElevated()) return;
+
             bool created;
             using (var mutex = new Mutex(true, "ClaudeWindowManager_SingleInstance", out created))
             {
+                // 切换管理员身份时，旧的进程正在退出，稍等它让出位置
+                if (!created)
+                {
+                    try { created = mutex.WaitOne(4000); } catch (AbandonedMutexException) { created = true; }
+                }
                 if (!created)
                 {
                     MessageBox.Show("小克窗口管理器已经在运行啦，看看任务栏右下角的托盘～", AppName);
@@ -62,13 +71,44 @@ namespace ClaudeWindowManager
                 Application.Run(new TrayApp(acceptInjected));
             }
         }
+
+        public static readonly bool IsAdmin = CheckAdmin();
+
+        static bool CheckAdmin()
+        {
+            try
+            {
+                using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        // 以管理员身份再启动一个自己。成功返回 true（UAC 点了「是」）。
+        public static bool TryStartElevated()
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas" });
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception) { return false; } // 用户取消了 UAC
+            catch (Exception ex) { Util.Log("管理员身份启动失败: " + ex); return false; }
+        }
+
+        // 从管理员进程启动一个普通权限的自己：交给资源管理器去开，它是普通权限的。
+        public static void StartNormal()
+        {
+            try { Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + Application.ExecutablePath + "\"") { UseShellExecute = false }); }
+            catch (Exception ex) { Util.Log("普通身份启动失败: " + ex); }
+        }
     }
 
     // ------------------------------------------------------------------ Win32
     static class Native
     {
         public const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105;
-        public const int WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205;
+        public const int WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202;
         public const uint LLKHF_INJECTED = 0x10, LLKHF_ALTDOWN = 0x20, LLMHF_INJECTED = 1;
         public const int VK_TAB = 9, VK_RETURN = 0xD, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_ESCAPE = 0x1B,
             VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_LMENU = 0xA4, VK_RMENU = 0xA5;
@@ -102,6 +142,15 @@ namespace ClaudeWindowManager
         [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int n, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc fn, uint pid, uint tid, uint flags);
         [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr h);
+        [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr menu, uint id, uint flags);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO
+        {
+            public int cbSize, flags;
+            public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+            public RECT rcCaret;
+        }
+        [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 
@@ -190,6 +239,12 @@ namespace ClaudeWindowManager
         {
             var mi = new Native.MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
             Native.GetMonitorInfo(mon, ref mi); return mi.rcWork.ToRectangle();
+        }
+
+        public static Rectangle MonitorBounds(IntPtr mon)
+        {
+            var mi = new Native.MONITORINFO(); mi.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
+            Native.GetMonitorInfo(mon, ref mi); return mi.rcMonitor.ToRectangle();
         }
 
         public static float DpiScale(IntPtr mon)
@@ -561,7 +616,7 @@ namespace ClaudeWindowManager
         IntPtr MsCallback(int n, IntPtr w, IntPtr l)
         {
             int msg = w.ToInt32();
-            if (n >= 0 && OnMouse != null && (msg == Native.WM_RBUTTONDOWN || msg == Native.WM_RBUTTONUP))
+            if (n >= 0 && OnMouse != null && (msg == Native.WM_RBUTTONDOWN || msg == Native.WM_RBUTTONUP || msg == Native.WM_LBUTTONDOWN || msg == Native.WM_LBUTTONUP))
             {
                 try
                 {
@@ -583,40 +638,65 @@ namespace ClaudeWindowManager
         readonly SwitcherForm form;
         readonly MruTracker mru;
         readonly Func<IntPtr, bool> isOurs;
-        readonly System.Windows.Forms.Timer showTimer = new System.Windows.Forms.Timer { Interval = 110 };
+        readonly System.Windows.Forms.Timer showTimer = new System.Windows.Forms.Timer { Interval = 50 };
         readonly System.Windows.Forms.Timer altPoll = new System.Windows.Forms.Timer { Interval = 60 };
         List<SwitchItem> items = new List<SwitchItem>();
         int sel = -1;
         bool active;
-        IntPtr monitor;
+        IntPtr monitor, fgAtBegin;
 
         public AltTabSwitcher(SwitcherForm form, MruTracker mru, Func<IntPtr, bool> isOurs)
         {
             this.form = form; this.mru = mru; this.isOurs = isOurs;
             showTimer.Tick += (s, e) => { showTimer.Stop(); if (active && items.Count > 0) form.ShowSwitcher(items, sel, monitor); };
-            altPoll.Tick += (s, e) => { if (active && !Util.KeyDown(Native.VK_MENU)) Commit(); };
+            altPoll.Tick += (s, e) => PollAlt();
             form.TileClicked += i => { if (active && i >= 0 && i < items.Count) { sel = i; Commit(); } };
             form.TileHovered += i => { if (active && i >= 0 && i < items.Count && i != sel) { sel = i; form.SetSelected(sel); } };
+            form.FooterClicked += () => { if (active) { Cancel(); OpenSystemTaskView(); } };
         }
 
         public bool IsActive { get { return active; } }
 
+        public bool IsSticky { get { return active && sticky; } }
+        public Rectangle FormBounds { get { return form.Visible ? form.Bounds : Rectangle.Empty; } }
+
         public bool OnKey(int msg, Native.KBDLLHOOKSTRUCT k)
         {
-            if ((k.flags & Native.LLKHF_INJECTED) != 0 && !AcceptInjected) return false;
+            bool injected = (k.flags & Native.LLKHF_INJECTED) != 0;
             bool down = msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN;
             int vk = (int)k.vkCode;
+            bool win = Util.KeyDown(Native.VK_LWIN) || Util.KeyDown(Native.VK_RWIN);
+
+            // Win+Tab：模拟出来的也认（触摸板「三指上滑 → 快捷键 Win+Tab」就是模拟按键）
+            if (vk == Native.VK_TAB && win && down && !active && TaskViewEnabled
+                && !Util.KeyDown(Native.VK_CONTROL) && !Util.KeyDown(Native.VK_MENU) && k.dwExtraInfo != OwnInputTag)
+            {
+                if (IsSystemSwitcher(Native.GetForegroundWindow())) return false;
+                StartAsync(false, true);
+                return true;
+            }
+            if (injected && !AcceptInjected) return false;
 
             if (vk == Native.VK_TAB)
             {
                 if (!down) return active; // 切换中的 Tab 抬起也吞掉
+                bool shift = Util.KeyDown(Native.VK_SHIFT);
+                if (active && sticky)
+                {
+                    // 已经开着小克的任务视图，再按一次 Win+Tab：换成系统的任务视图（虚拟桌面在那里）
+                    if (win) { Cancel(); OpenSystemTaskView(); return true; }
+                    Move(shift ? -1 : 1);
+                    return true;
+                }
                 bool alt = (k.flags & Native.LLKHF_ALTDOWN) != 0 || Util.KeyDown(Native.VK_MENU);
                 if (!alt) return false;
-                bool shift = Util.KeyDown(Native.VK_SHIFT);
                 if (!active)
                 {
-                    if (!Enabled || Util.KeyDown(Native.VK_CONTROL) || Util.KeyDown(Native.VK_LWIN) || Util.KeyDown(Native.VK_RWIN)) return false;
-                    Begin(shift);
+                    if (!Enabled || Util.KeyDown(Native.VK_CONTROL) || win) return false;
+                    // 系统自己的 Alt+Tab 已经开着（比如从管理员权限的游戏里按的，钩子没收到第一下），
+                    // 就别再叠一个上去，交给系统处理完。
+                    if (IsSystemSwitcher(Native.GetForegroundWindow())) return false;
+                    StartAsync(shift, false);
                 }
                 else Move(shift ? -1 : 1);
                 return true;
@@ -636,14 +716,61 @@ namespace ClaudeWindowManager
                 }
                 return false;
             }
-            if (vk == Native.VK_MENU || vk == Native.VK_LMENU || vk == Native.VK_RMENU) Commit(); // Alt 抬起照常放行
+            if (!sticky && (vk == Native.VK_MENU || vk == Native.VK_LMENU || vk == Native.VK_RMENU))
+            {
+                // 先把 Alt 抬起吞掉，切到目标窗口之后再补一个「空按键 + Alt 抬起」发给它。
+                // 不然目标窗口会收到一个单独的 Alt 抬起，WPS / Office 之类就会亮出 Alt 快捷键提示、菜单栏。
+                altToRelease = vk; altReleaseExt = (k.flags & 1) != 0; altReleaseScan = (ushort)k.scanCode;
+                form.BeginInvoke(new Action(Commit));
+                return true;
+            }
             return false;
         }
 
-        void Begin(bool shift)
+        // ---- Win+Tab / 任务栏「任务视图」按钮：同样的界面，但松开按键也不关，点选或回车才切换
+        public bool TaskViewEnabled = true;
+        public static readonly IntPtr OwnInputTag = new IntPtr(0x434C4B57); // 「CLKW」，标记小克自己模拟的按键
+        bool sticky;
+
+        /// 任务栏按钮点一下：开着就关，关着就开（跟系统的任务视图按钮一样）
+        public void ToggleSticky()
         {
-            SendDummyKey(); // 防止单独的 Alt 抬起把当前程序的菜单栏点亮
+            if (active) { Cancel(); return; }
+            commitPending = false; pendingMoves.Clear();
+            Begin(false, true, true);
+        }
+
+        // ---- 钩子里只记一下「开始了」就马上返回，扫描窗口、取图标这些慢活放到界面线程去做。
+        // 钩子回调卡住的话，整个系统的键盘都会跟着卡（Alt+Tab 偶尔顿一下就是这个原因）。
+        bool ready, commitPending;
+        readonly List<int> pendingMoves = new List<int>();
+
+        void StartAsync(bool shift, bool stickyMode)
+        {
+            active = true; sticky = stickyMode; ready = false; commitPending = false; pendingMoves.Clear();
+            items = new List<SwitchItem>(); sel = -1;
+            SendDummyKey(); // 防止单独的 Alt / Win 抬起把菜单栏点亮、打开开始菜单
+            form.BeginInvoke(new Action(() => { if (active && !ready) Begin(shift, stickyMode, false); }));
+        }
+
+        /// 点了小克界面外面：收起来（点击照常放行）
+        public void OnOutsideClick(Point pt)
+        {
+            if (active && sticky && !form.Bounds.Contains(pt)) Cancel();
+        }
+
+        public void OpenSystemTaskView()
+        {
+            try { Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}"); }
+            catch (Exception ex) { Util.Log("打开系统任务视图失败: " + ex); }
+        }
+
+        void Begin(bool shift, bool stickyMode, bool atCursor)
+        {
+            sticky = stickyMode;
+            form.Footer = stickyMode ? "打开系统任务视图（虚拟桌面）· 再按一次 Win+Tab 也行" : null;
             IntPtr fg = Native.GetForegroundWindow();
+            fgAtBegin = fg;
             IntPtr fgRoot = fg == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(fg, Native.GA_ROOTOWNER);
             mru.Touch(fg);
             var wins = WindowScanner.ScanWindows(null);
@@ -654,12 +781,40 @@ namespace ClaudeWindowManager
             if (items.Count == 0) sel = -1;
             else if (shift) sel = items.Count - 1;
             else sel = (items.Count > 1 && items[0].Contains(fgRoot)) ? 1 : 0;
-            showTimer.Stop(); showTimer.Start();
+            if (atCursor) monitor = Native.MonitorFromPoint(new Native.POINT { X = Cursor.Position.X, Y = Cursor.Position.Y }, 2);
+            ready = true;
+            foreach (int d in pendingMoves) Move(d); // 准备期间按过的 Tab / 方向键补上
+            pendingMoves.Clear();
+            if (commitPending) { Commit(); return; } // 准备期间 Alt 已经松开了（快速 Alt+Tab）
             altPoll.Start();
+            showTimer.Stop();
+            if (!stickyMode) showTimer.Start();
+            else if (items.Count > 0) form.ShowSwitcher(items, sel, monitor); // 任务视图模式不用等，马上显示
+            else Cancel();
+        }
+
+        // 兜底：有时候收不到 Alt 抬起（前台是管理员权限的程序时，钩子会被系统跳过），
+        // 所以每 60ms 自己看一眼，任何一条不对就收起来，绝不让切换界面卡在屏幕上。
+        void PollAlt()
+        {
+            if (!active) { altPoll.Stop(); form.HideSwitcher(); return; }
+            if (!sticky && !Util.KeyDown(Native.VK_MENU) && !Util.KeyDown(Native.VK_LMENU) && !Util.KeyDown(Native.VK_RMENU)) { Commit(); return; }
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero || fg == form.Handle || fg == fgAtBegin) return;
+            // 切换途中前台被别人换掉了（多半是系统的 Alt+Tab 抢先切走了）：我们这边作废
+            Cancel();
+        }
+
+        static bool IsSystemSwitcher(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return false;
+            string c = Util.ClassName(h);
+            return c == "XamlExplorerHostIslandWindow" || c == "MultitaskingViewFrame" || c == "TaskSwitcherWnd" || c == "ForegroundStaging";
         }
 
         void Move(int delta)
         {
+            if (!ready) { pendingMoves.Add(delta); return; }
             if (items.Count == 0) return;
             if (Math.Abs(delta) > 1) { int n = sel + delta; if (n >= 0 && n < items.Count) sel = n; }
             else sel = ((sel + delta) % items.Count + items.Count) % items.Count;
@@ -668,16 +823,36 @@ namespace ClaudeWindowManager
 
         void Cancel()
         {
-            active = false; showTimer.Stop(); altPoll.Stop(); form.HideSwitcher();
+            active = false; ready = false; showTimer.Stop(); altPoll.Stop(); form.HideSwitcher();
+            ReleaseAlt();
         }
 
         void Commit()
         {
-            if (!active) return;
-            active = false; showTimer.Stop(); altPoll.Stop();
+            if (!active) { ReleaseAlt(); return; }
+            if (!ready) { commitPending = true; return; }
+            active = false; ready = false; showTimer.Stop(); altPoll.Stop();
             SwitchItem it = (sel >= 0 && sel < items.Count) ? items[sel] : null;
             form.HideSwitcher();
             if (it != null) Activate(it);
+            ReleaseAlt();
+        }
+
+        // 被吞掉的 Alt 抬起：在新的前台窗口上补发，前面垫一个空按键（0xE8），这样它不会被当成「单按了一下 Alt」
+        int altToRelease;
+        bool altReleaseExt;
+        ushort altReleaseScan;
+
+        void ReleaseAlt()
+        {
+            if (altToRelease == 0) return;
+            var inputs = new Native.INPUT[3];
+            inputs[0].type = 1; inputs[0].u.ki.wVk = 0xE8; inputs[0].u.ki.dwExtraInfo = OwnInputTag;
+            inputs[1].type = 1; inputs[1].u.ki.wVk = 0xE8; inputs[1].u.ki.dwFlags = 2; inputs[1].u.ki.dwExtraInfo = OwnInputTag;
+            inputs[2].type = 1; inputs[2].u.ki.wVk = (ushort)altToRelease; inputs[2].u.ki.wScan = altReleaseScan;
+            inputs[2].u.ki.dwFlags = 2u | (altReleaseExt ? 1u : 0u); inputs[2].u.ki.dwExtraInfo = OwnInputTag;
+            altToRelease = 0;
+            Native.SendInput(3, inputs, Marshal.SizeOf(typeof(Native.INPUT)));
         }
 
         static void Activate(SwitchItem it)
@@ -789,7 +964,7 @@ namespace ClaudeWindowManager
         public void ShowSwitcher(List<SwitchItem> list, int selected, IntPtr monitor)
         {
             ClearThumbs();
-            items = list; sel = selected;
+            items = list; sel = selected; footerHot = false; Cursor = Cursors.Default;
             s = Util.DpiScale(monitor);
             light = Util.LightTheme();
             if (font != null) font.Dispose();
@@ -814,17 +989,49 @@ namespace ClaudeWindowManager
             if (Visible) Hide();
         }
 
+        // 图标和程序名都缓存起来：每次现取的话，碰上忙着的程序（比如在跑的游戏）
+        // 每个图标都可能卡几十毫秒，Alt+Tab 就会慢半拍。
+        readonly Dictionary<IntPtr, string> appNames = new Dictionary<IntPtr, string>();
+
         void LoadIconsAndHeaders()
         {
-            foreach (var b in icons.Values) if (b != null) b.Dispose();
-            icons.Clear(); headers.Clear();
+            headers.Clear();
             foreach (var it in items)
             {
-                foreach (var m in it.Members) icons[m.Hwnd] = Util.WindowIcon(m.Hwnd);
+                foreach (var m in it.Members) Prefetch(m.Hwnd);
                 if (it.IsGroup)
-                    headers[it.Primary.Hwnd] = "组 | " + Util.AppName(it.Primary.Hwnd, it.Primary.Title) + " 和另外 " + (it.Members.Count - 1) + " 个窗口";
+                {
+                    string app;
+                    if (!appNames.TryGetValue(it.Primary.Hwnd, out app)) app = appNames[it.Primary.Hwnd] = Util.AppName(it.Primary.Hwnd, it.Primary.Title);
+                    headers[it.Primary.Hwnd] = "组 | " + app + " 和另外 " + (it.Members.Count - 1) + " 个窗口";
+                }
             }
         }
+
+        /// 提前取好窗口图标（没缓存过才取）。托盘那边会在空闲时定期调用。
+        public void Prefetch(IntPtr h)
+        {
+            if (!icons.ContainsKey(h)) icons[h] = Util.WindowIcon(h);
+        }
+
+        /// 清掉已经关掉的窗口的缓存
+        public void PruneCache()
+        {
+            var dead = new List<IntPtr>();
+            foreach (var h in icons.Keys) if (!Native.IsWindow(h)) dead.Add(h);
+            foreach (var h in dead) { if (icons[h] != null) icons[h].Dispose(); icons.Remove(h); }
+            dead.Clear();
+            foreach (var h in appNames.Keys) if (!Native.IsWindow(h)) dead.Add(h);
+            foreach (var h in dead) appNames.Remove(h);
+            // 当时没取到图标的（程序正忙），隔一阵子再给一次机会
+            if (++pruneCount % 20 == 0)
+            {
+                dead.Clear();
+                foreach (var kv in icons) if (kv.Value == null) dead.Add(kv.Key);
+                foreach (var h in dead) icons.Remove(h);
+            }
+        }
+        int pruneCount;
 
         Rectangle DoLayout(Rectangle work)
         {
@@ -846,6 +1053,14 @@ namespace ClaudeWindowManager
             Columns = cols;
             int width = outer * 2 + cols * tileW + (cols - 1) * gap;
             int height = outer * 2 + rows * tileH + (rows - 1) * gap;
+            footerRect = Rectangle.Empty;
+            if (Footer != null)
+            {
+                int fh = (int)(30 * s);
+                width = Math.Max(width, (int)(360 * s));
+                footerRect = new Rectangle(outer, height - outer + gap, width - outer * 2, fh);
+                height += fh + gap;
+            }
 
             for (int i = 0; i < items.Count; i++)
             {
@@ -961,7 +1176,16 @@ namespace ClaudeWindowManager
                     }
                 }
             }
+            if (Footer != null && !footerRect.IsEmpty)
+                TextRenderer.DrawText(g, Footer, font, footerRect, footerHot ? Accent : (light ? Color.FromArgb(110, 110, 110) : Color.FromArgb(170, 170, 170)),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
+
+        /// 窗口底部的一行小字（Win+Tab 模式下是「打开系统任务视图」），点它触发 FooterClicked。null 就不显示。
+        public string Footer;
+        public event Action FooterClicked;
+        Rectangle footerRect;
+        bool footerHot;
 
         int TileAt(Point p) { for (int i = 0; i < tiles.Count; i++) if (tiles[i].Contains(p)) return i; return -1; }
 
@@ -969,11 +1193,14 @@ namespace ClaudeWindowManager
         {
             base.OnMouseMove(e);
             int i = TileAt(e.Location); if (i >= 0 && TileHovered != null) TileHovered(i);
+            bool hot = footerRect.Contains(e.Location);
+            if (hot != footerHot) { footerHot = hot; Cursor = hot ? Cursors.Hand : Cursors.Default; Invalidate(footerRect); }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (footerRect.Contains(e.Location)) { if (FooterClicked != null) FooterClicked(); return; }
             int i = TileAt(e.Location); if (i >= 0 && TileClicked != null) TileClicked(i);
         }
     }
@@ -985,31 +1212,87 @@ namespace ClaudeWindowManager
         public event Action<string> Notify;
         readonly Form host;
         readonly Func<IntPtr, bool> isOurs;
-        IntPtr pending;
         static readonly HashSet<string> skip = new HashSet<string> { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
+        readonly Native.WinEventProc proc;
+        IntPtr hook;
+        IntPtr pending;               // 直接拦下的右键（已知会弹系统菜单的窗口）
+        IntPtr watchRoot; string watchKey; int watchTick; Point watchPt; // 没把握的窗口：放行，看它弹什么
+        // 记住每个软件（进程名|窗口类名）标题栏右键弹的是不是系统菜单：true = 是，false = 它自己的菜单
+        readonly Dictionary<string, bool> learned = new Dictionary<string, bool>();
+        const string LearnKey = @"Software\ClaudeWindowManager\CaptionMenuApps";
 
-        public CaptionMenu(Form host, Func<IntPtr, bool> isOurs) { this.host = host; this.isOurs = isOurs; }
+        public CaptionMenu(Form host, Func<IntPtr, bool> isOurs)
+        {
+            this.host = host; this.isOurs = isOurs;
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(LearnKey))
+                    if (k != null)
+                        foreach (var n in k.GetValueNames()) { object v = k.GetValue(n); if (v is int) learned[n] = (int)v != 0; }
+            }
+            catch { }
+            proc = OnMenuPopup;
+            // EVENT_SYSTEM_MENUPOPUPSTART，OUTOFCONTEXT | SKIPOWNPROCESS
+            hook = Native.SetWinEventHook(6, 6, IntPtr.Zero, proc, 0, 0, 2);
+        }
 
+        /// 标准标题栏的窗口（或以前确认过会弹系统菜单的软件）：直接拦下右键弹小克的菜单，不闪。
+        /// 没把握的窗口（比如 Snipaste 贴图这种整块都能拖的）：右键放行，看它弹出来的是什么，
+        /// 是系统菜单才换掉，并记住这个软件，下次就直接拦；是它自己的菜单就记住、以后不碰。
         public bool OnMouse(int msg, Native.MSLLHOOKSTRUCT m)
         {
             if ((m.flags & Native.LLMHF_INJECTED) != 0 && !AcceptInjected) return false;
             if (msg == Native.WM_RBUTTONDOWN)
             {
-                pending = IntPtr.Zero;
+                pending = IntPtr.Zero; watchRoot = IntPtr.Zero;
                 if (!Enabled || Util.KeyDown(Native.VK_SHIFT)) return false; // Shift+右键 = 原来的系统菜单
-                IntPtr target = CaptionWindowAt(m.pt);
-                if (target == IntPtr.Zero) return false;
-                pending = target;
-                return true;
+                IntPtr root = CaptionWindowAt(m.pt);
+                if (root == IntPtr.Zero) return false;
+                string key = KeyOf(root);
+                bool sys;
+                if (learned.TryGetValue(key, out sys) ? sys : HasStandardCaption(root)) { pending = root; return true; }
+                if (learned.ContainsKey(key)) return false; // 确认过是它自己的菜单
+                watchRoot = root; watchKey = key;
+                return false;
             }
-            if (msg == Native.WM_RBUTTONUP && pending != IntPtr.Zero)
+            if (msg == Native.WM_RBUTTONUP)
             {
-                IntPtr t = pending; pending = IntPtr.Zero;
-                Point pt = new Point(m.pt.X, m.pt.Y);
-                host.BeginInvoke(new Action(() => ShowMenu(t, pt)));
-                return true;
+                if (pending != IntPtr.Zero)
+                {
+                    IntPtr t = pending; pending = IntPtr.Zero;
+                    Point pt = new Point(m.pt.X, m.pt.Y);
+                    host.BeginInvoke(new Action(() => ShowMenu(t, pt)));
+                    return true;
+                }
+                if (watchRoot != IntPtr.Zero) { watchTick = Environment.TickCount; watchPt = new Point(m.pt.X, m.pt.Y); }
             }
             return false;
+        }
+
+        static bool HasStandardCaption(IntPtr h)
+        {
+            long style = Native.GetWindowLongPtr(h, -16).ToInt64(); // GWL_STYLE
+            return (style & 0xC00000) == 0xC00000 && (style & 0x80000) != 0; // WS_CAPTION + WS_SYSMENU
+        }
+
+        readonly Dictionary<uint, string> procNames = new Dictionary<uint, string>();
+        string KeyOf(IntPtr h)
+        {
+            uint pid; Native.GetWindowThreadProcessId(h, out pid);
+            string name;
+            if (!procNames.TryGetValue(pid, out name))
+            {
+                try { name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { name = "?"; }
+                if (procNames.Count > 200) procNames.Clear();
+                procNames[pid] = name;
+            }
+            return name + "|" + Util.ClassName(h);
+        }
+
+        void Learn(string key, bool sys)
+        {
+            learned[key] = sys;
+            try { using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(LearnKey)) k.SetValue(key, sys ? 1 : 0, Microsoft.Win32.RegistryValueKind.DWord); } catch { }
         }
 
         IntPtr CaptionWindowAt(Native.POINT pt)
@@ -1035,6 +1318,40 @@ namespace ClaudeWindowManager
             IntPtr r;
             if (Native.SendMessageTimeout(h, 0x84, IntPtr.Zero, lp, 0x2, 120, out r) == IntPtr.Zero) return 0;
             return (short)(r.ToInt64() & 0xFFFF);
+        }
+
+        void OnMenuPopup(IntPtr hk, uint ev, IntPtr menuWnd, int idObject, int idChild, uint thread, uint time)
+        {
+            if (!Enabled || menuWnd == IntPtr.Zero || watchRoot == IntPtr.Zero) return;
+            if (unchecked(Environment.TickCount - watchTick) > 1500) return;
+            var gi = new Native.GUITHREADINFO(); gi.cbSize = Marshal.SizeOf(typeof(Native.GUITHREADINFO));
+            if (!Native.GetGUIThreadInfo(thread, ref gi) || gi.hwndMenuOwner == IntPtr.Zero) return;
+            uint menuPid, rootPid;
+            Native.GetWindowThreadProcessId(gi.hwndMenuOwner, out menuPid);
+            Native.GetWindowThreadProcessId(watchRoot, out rootPid);
+            if (menuPid != rootPid) return; // 不是那个窗口弹的菜单
+            IntPtr root = watchRoot; string key = watchKey; watchRoot = IntPtr.Zero;
+            IntPtr r;
+            if (Native.SendMessageTimeout(menuWnd, 0x01E1 /*MN_GETHMENU*/, IntPtr.Zero, IntPtr.Zero, 0x2, 100, out r) == IntPtr.Zero || r == IntPtr.Zero) return;
+            bool sys = IsSystemMenu(r);
+            Learn(key, sys);
+            if (!sys) return;
+            Point pt = watchPt;
+            // 关掉系统菜单（DefWindowProc 收到 WM_CANCELMODE 会结束菜单），再弹小克的
+            IntPtr dummy;
+            Native.SendMessageTimeout(gi.hwndMenuOwner, 0x001F /*WM_CANCELMODE*/, IntPtr.Zero, IntPtr.Zero, 0x2, 200, out dummy);
+            if (Native.IsWindow(menuWnd) && Native.IsWindowVisible(menuWnd))
+                Native.PostMessage(menuWnd, 0x0100 /*WM_KEYDOWN*/, new IntPtr(0x1B), IntPtr.Zero);
+            host.BeginInvoke(new Action(() => ShowMenu(root, pt)));
+        }
+
+        static bool IsSystemMenu(IntPtr menu)
+        {
+            const uint NOTFOUND = 0xFFFFFFFF;
+            // SC_CLOSE、SC_MOVE、SC_MINIMIZE 都在，才算系统菜单
+            return Native.GetMenuState(menu, 0xF060, 0) != NOTFOUND
+                && Native.GetMenuState(menu, 0xF010, 0) != NOTFOUND
+                && Native.GetMenuState(menu, 0xF020, 0) != NOTFOUND;
         }
 
         void ShowMenu(IntPtr target, Point pt)
@@ -1145,11 +1462,132 @@ namespace ClaudeWindowManager
     }
 
     // ------------------------------------------------------------------ 托盘程序
+    // ------------------------------------------------------------------ 任务栏「任务视图」按钮的位置
+    // Win11 任务栏是 XAML 画的，只能用 UI 自动化（COM 版）问出按钮在哪。任务栏自动隐藏时问不到，
+    // 所以后台线程每 0.4 秒看一眼：任务栏露出来了、而且上次问已经过了 3 秒，就再问一次，结果缓存起来。
+    // 钩子里只比对缓存的矩形，不在钩子里做慢的事。
+    [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IUIAutomation
+    {
+        void _CompareElements(); void _CompareRuntimeIds(); void _GetRootElement();
+        IUIAutomationElement ElementFromHandle(IntPtr hwnd);
+        void _ElementFromPoint(); void _GetFocusedElement(); void _GetRootElementBuildCache(); void _ElementFromHandleBuildCache();
+        void _ElementFromPointBuildCache(); void _GetFocusedElementBuildCache(); void _CreateTreeWalker(); void _ControlViewWalker();
+        void _ContentViewWalker(); void _RawViewWalker(); void _RawViewCondition(); void _ControlViewCondition(); void _ContentViewCondition();
+        void _CreateCacheRequest(); void _CreateTrueCondition(); void _CreateFalseCondition();
+        [return: MarshalAs(UnmanagedType.Interface)] object CreatePropertyCondition(int propertyId, [MarshalAs(UnmanagedType.Struct)] object value);
+    }
+
+    [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IUIAutomationElement
+    {
+        void _SetFocus(); void _GetRuntimeId();
+        IUIAutomationElement FindFirst(int scope, [MarshalAs(UnmanagedType.Interface)] object condition);
+        void _FindAll(); void _FindFirstBuildCache(); void _FindAllBuildCache(); void _BuildUpdatedCache();
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int propertyId);
+    }
+
+    class TaskViewButtonLocator : IDisposable
+    {
+        readonly object gate = new object();
+        readonly Dictionary<IntPtr, Rectangle> rects = new Dictionary<IntPtr, Rectangle>(); // 任务栏窗口 → 按钮位置
+        readonly Dictionary<IntPtr, DateTime> lastQuery = new Dictionary<IntPtr, DateTime>();
+        volatile bool stop;
+        Thread thread;
+
+        public void Start()
+        {
+            thread = new Thread(Loop) { IsBackground = true, Name = "TaskViewButtonLocator" };
+            thread.SetApartmentState(ApartmentState.MTA);
+            thread.Start();
+        }
+
+        /// 钩子里调用：这个点是不是在任务视图按钮上
+        public bool Hit(Native.POINT pt)
+        {
+            IntPtr h = Native.WindowFromPoint(pt);
+            IntPtr root = h == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(h, Native.GA_ROOT);
+            if (root == IntPtr.Zero) return false;
+            lock (gate)
+            {
+                Rectangle r;
+                return rects.TryGetValue(root, out r) && r.Contains(pt.X, pt.Y);
+            }
+        }
+
+        void Loop()
+        {
+            IUIAutomation uia = null;
+            try { uia = (IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"))); }
+            catch (Exception ex) { Util.Log("UI 自动化不可用，任务栏按钮接管不了: " + ex.Message); return; }
+            while (!stop)
+            {
+                try
+                {
+                    foreach (IntPtr tray in Trays())
+                    {
+                        if (!Shown(tray)) continue;
+                        DateTime last;
+                        lock (gate) if (lastQuery.TryGetValue(tray, out last) && (DateTime.Now - last).TotalSeconds < 3) continue;
+                        Rectangle r = Query(uia, tray);
+                        lock (gate)
+                        {
+                            lastQuery[tray] = DateTime.Now;
+                            if (r.IsEmpty) rects.Remove(tray); else rects[tray] = r;
+                        }
+                    }
+                }
+                catch (Exception ex) { Util.Log("找任务视图按钮: " + ex.Message); }
+                Thread.Sleep(400);
+            }
+        }
+
+        static List<IntPtr> Trays()
+        {
+            var list = new List<IntPtr>();
+            Native.EnumWindows((h, l) =>
+            {
+                string c = Util.ClassName(h);
+                if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") list.Add(h);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        // 任务栏有没有露在屏幕里（自动隐藏时它会缩到屏幕外，只剩一两个像素）
+        static bool Shown(IntPtr tray)
+        {
+            if (!Native.IsWindowVisible(tray)) return false;
+            Native.RECT wr; Native.GetWindowRect(tray, out wr);
+            Rectangle r = wr.ToRectangle();
+            Rectangle mon = Util.MonitorBounds(Native.MonitorFromWindow(tray, 2));
+            Rectangle x = Rectangle.Intersect(r, mon);
+            return x.Width * x.Height >= r.Width * r.Height * 0.9;
+        }
+
+        static Rectangle Query(IUIAutomation uia, IntPtr tray)
+        {
+            IUIAutomationElement root = uia.ElementFromHandle(tray);
+            if (root == null) return Rectangle.Empty;
+            object cond = uia.CreatePropertyCondition(30011, "TaskViewButton"); // UIA_AutomationIdPropertyId
+            IUIAutomationElement b = root.FindFirst(4, cond);                     // TreeScope_Descendants
+            if (b == null) return Rectangle.Empty;
+            var v = b.GetCurrentPropertyValue(30001) as double[];                 // UIA_BoundingRectanglePropertyId
+            if (v == null || v.Length < 4 || v[2] <= 0 || v[3] <= 0) return Rectangle.Empty;
+            return new Rectangle((int)v[0], (int)v[1], (int)v[2], (int)v[3]);
+        }
+
+        public void Dispose() { stop = true; }
+    }
+
     class TrayApp : ApplicationContext
     {
         const string RegKey = @"Software\ClaudeWindowManager";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "ClaudeWindowManager";
+        const string TaskName = "ClaudeWindowManager";
+
+        public static bool RunAsAdminSetting { get { return GetSetting("RunAsAdmin", false); } }
 
         readonly NotifyIcon tray;
         readonly SwitcherForm switcher;
@@ -1159,9 +1597,40 @@ namespace ClaudeWindowManager
         readonly AltTabSwitcher altTab;
         readonly CaptionMenu caption;
         readonly System.Windows.Forms.Timer rehook = new System.Windows.Forms.Timer { Interval = 5 * 60 * 1000 };
-        ToolStripMenuItem miAltTab, miCaption, miStartup, miPin;
+        readonly System.Windows.Forms.Timer prefetch = new System.Windows.Forms.Timer { Interval = 3000 };
+        readonly TaskViewButtonLocator tvLocator = new TaskViewButtonLocator();
+        bool tvPending; // 任务视图按钮按下了，等抬起
+        ToolStripMenuItem miAltTab, miCaption, miStartup, miPin, miTaskView;
         HotkeyWindow hotkey;
         Func<IntPtr, bool> isOursFn;
+
+        // 鼠标钩子：任务栏的任务视图按钮 → 小克的界面；点在小克界面外面 → 收起；右键 → 标题栏菜单
+        bool OnMouse(int msg, Native.MSLLHOOKSTRUCT m)
+        {
+            if (msg == Native.WM_LBUTTONDOWN)
+            {
+                tvPending = false;
+                if (altTab.TaskViewEnabled && (m.flags & Native.LLMHF_INJECTED) == 0 && tvLocator.Hit(m.pt))
+                {
+                    tvPending = true;
+                    return true;
+                }
+                if (altTab.IsSticky)
+                {
+                    Point pt = new Point(m.pt.X, m.pt.Y);
+                    switcher.BeginInvoke(new Action(() => altTab.OnOutsideClick(pt)));
+                }
+                return false;
+            }
+            if (msg == Native.WM_LBUTTONUP)
+            {
+                if (!tvPending) return false;
+                tvPending = false;
+                switcher.BeginInvoke(new Action(altTab.ToggleSticky));
+                return true;
+            }
+            return caption.OnMouse(msg, m);
+        }
 
         public TrayApp(bool acceptInjected)
         {
@@ -1179,22 +1648,43 @@ namespace ClaudeWindowManager
 
             altTab.Enabled = GetSetting("AltTab", true);
             caption.Enabled = GetSetting("CaptionMenu", true);
+            altTab.TaskViewEnabled = GetSetting("TaskView", true);
 
             hooks.OnKey = altTab.OnKey;
-            hooks.OnMouse = caption.OnMouse;
+            hooks.OnMouse = OnMouse;
             hooks.Install();
             // Windows 会悄悄卸掉响应太慢的钩子，定期重装一次保险
             rehook.Tick += (s, e) => { if (!altTab.IsActive) hooks.Install(); };
             rehook.Start();
+            tvLocator.Start();
+
+            // 空闲时提前把各窗口的图标取好，Alt+Tab 打开时就不用现取了
+            prefetch.Tick += (s, e) =>
+            {
+                if (altTab.IsActive) return;
+                try
+                {
+                    foreach (var w in WindowScanner.ScanWindows(null)) if (!isOurs(w.Hwnd)) switcher.Prefetch(w.Hwnd);
+                    switcher.PruneCache();
+                }
+                catch (Exception ex) { Util.Log("预取图标: " + ex.Message); }
+            };
+            prefetch.Start();
 
             var menu = new ContextMenuStrip();
             var title = new ToolStripMenuItem(Program.AppName + " " + Program.Version) { Enabled = false };
             miAltTab = new ToolStripMenuItem("Alt+Tab：分组窗口只显示一次") { Checked = altTab.Enabled };
             miAltTab.Click += (s, e) => { altTab.Enabled = !altTab.Enabled; miAltTab.Checked = altTab.Enabled; SetSetting("AltTab", altTab.Enabled); };
+            miTaskView = new ToolStripMenuItem("Win+Tab / 任务视图按钮：也用小克的界面") { Checked = altTab.TaskViewEnabled };
+            miTaskView.Click += (s, e) => { altTab.TaskViewEnabled = !altTab.TaskViewEnabled; miTaskView.Checked = altTab.TaskViewEnabled; SetSetting("TaskView", altTab.TaskViewEnabled); };
             miCaption = new ToolStripMenuItem("标题栏右键：只显示置顶") { Checked = caption.Enabled };
             miCaption.Click += (s, e) => { caption.Enabled = !caption.Enabled; miCaption.Checked = caption.Enabled; SetSetting("CaptionMenu", caption.Enabled); };
+            // 管理员身份运行之后，开机自启改用「计划任务（最高权限）」，这样开机不会每次弹 UAC
+            if (Program.IsAdmin && RunAsAdminSetting && RunKeyExists()) SetStartup(true);
             miStartup = new ToolStripMenuItem("开机自动启动") { Checked = IsStartup() };
             miStartup.Click += (s, e) => { SetStartup(!IsStartup()); miStartup.Checked = IsStartup(); };
+            var miAdmin = new ToolStripMenuItem("以管理员身份运行（游戏里也能用）") { Checked = Program.IsAdmin };
+            miAdmin.Click += (s, e) => ToggleAdmin();
             // 给没有标题栏的软件（比如 HMCL）用的入口：列出所有窗口，点一下切换置顶
             miPin = new ToolStripMenuItem("置顶窗口（Win+Ctrl+T）");
             miPin.DropDownItems.Add("(加载中)");
@@ -1203,7 +1693,7 @@ namespace ClaudeWindowManager
             miHelp.Click += (s, e) => ShowHelp();
             var miExit = new ToolStripMenuItem("退出");
             miExit.Click += (s, e) => ExitThread();
-            menu.Items.AddRange(new ToolStripItem[] { title, new ToolStripSeparator(), miPin, new ToolStripSeparator(), miAltTab, miCaption, miStartup,
+            menu.Items.AddRange(new ToolStripItem[] { title, new ToolStripSeparator(), miPin, new ToolStripSeparator(), miAltTab, miTaskView, miCaption, miStartup, miAdmin,
                 new ToolStripSeparator(), miHelp, miExit });
 
             tray = new NotifyIcon { Icon = Logo.TrayIcon(), Text = Program.AppName, ContextMenuStrip = menu, Visible = true };
@@ -1214,7 +1704,9 @@ namespace ClaudeWindowManager
             if (!hotkey.Registered)
                 Util.Log("Win+Ctrl+T 已被别的程序占用（比如 PowerToys 的「始终置顶」），快捷键没注册上");
 
-            if (!GetSetting("Welcomed", false))
+            if (RunAsAdminSetting && !Program.IsAdmin)
+                Notify("这次是以普通身份运行的（UAC 被取消了）。\n在管理员权限的程序（比如一些游戏）里，小克的 Alt+Tab 和置顶会用不了。");
+            else if (!GetSetting("Welcomed", false))
             {
                 SetSetting("Welcomed", true);
                 tray.ShowBalloonTip(5000, Program.AppName, "小克在托盘里待命啦 (≧▽≦)\n右键这个图标可以开关功能、设开机自启。", ToolTipIcon.Info);
@@ -1275,7 +1767,11 @@ namespace ClaudeWindowManager
                 "  想要原来的系统菜单（移动、大小……）就按住 Shift 再右键，或者按 Alt+空格。\n\n" +
                 "· 没有标题栏的软件（比如 HMCL）：选中它按 Win+Ctrl+T 切换置顶，\n" +
                 "  或者右键托盘图标 →「置顶窗口」，在列表里点它（打勾的是已置顶的）。\n\n" +
-                "· 右键托盘图标可以单独开关这两个功能，或者设成开机自动启动。",
+                "· Win+Tab / 任务栏的任务视图按钮：也打开小克的界面，松开不会关，点选或回车切换。\n" +
+                "  底部可以打开系统任务视图（虚拟桌面），再按一次 Win+Tab 也行。\n\n" +
+                "· 在游戏等「管理员权限」的程序里用不了？右键托盘图标 →\n" +
+                "  「以管理员身份运行」，点 UAC 的「是」就好。\n\n" +
+                "· 右键托盘图标可以单独开关这几个功能，或者设成开机自动启动。",
                 Program.AppName);
         }
 
@@ -1291,27 +1787,97 @@ namespace ClaudeWindowManager
             try { using (var k = Registry.CurrentUser.CreateSubKey(RegKey)) k.SetValue(name, v ? 1 : 0, RegistryValueKind.DWord); } catch { }
         }
 
-        static bool IsStartup()
+        void ToggleAdmin()
+        {
+            if (!Program.IsAdmin)
+            {
+                // 普通 → 管理员：先记下设置，再弹 UAC 启动管理员版本，成功就退出自己
+                SetSetting("RunAsAdmin", true);
+                if (Program.TryStartElevated()) { ExitThread(); return; }
+                SetSetting("RunAsAdmin", false); // UAC 点了「否」
+                return;
+            }
+            // 管理员 → 普通：开机自启换回注册表方式，再以普通身份重启
+            SetSetting("RunAsAdmin", false);
+            if (TaskExists()) { SetStartup(true); }
+            Program.StartNormal();
+            ExitThread();
+        }
+
+        static bool RunKeyExists()
         {
             try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(RunName) != null; } catch { return false; }
         }
 
+        static bool IsStartup() { return RunKeyExists() || TaskExists(); }
+
+        // 开机自启：普通身份用注册表 Run；管理员身份用计划任务（最高权限，开机不弹 UAC）。
         static void SetStartup(bool on)
         {
+            bool useTask = on && Program.IsAdmin && RunAsAdminSetting;
             try
             {
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                 {
-                    if (on) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                    if (on && !useTask) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
                     else k.DeleteValue(RunName, false);
                 }
             }
             catch (Exception ex) { Util.Log("设置开机启动失败: " + ex); }
+            if (useTask) CreateTask();
+            else if (Program.IsAdmin && TaskExists()) RunSchtasks("/delete /tn " + TaskName + " /f");
+        }
+
+        static bool TaskExists() { return RunSchtasks("/query /tn " + TaskName) == 0; }
+
+        static void CreateTask()
+        {
+            string user = Environment.UserDomainName + "\\" + Environment.UserName;
+            string esc = System.Security.SecurityElement.Escape(Application.ExecutablePath);
+            // 用 XML 是为了关掉默认的「用电池时不启动」和「运行 3 天后自动停止」
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n" +
+                "  <RegistrationInfo><Description>小克窗口管理器 开机自启（管理员身份）</Description></RegistrationInfo>\n" +
+                "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + System.Security.SecurityElement.Escape(user) + "</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>\n" +
+                "  <Principals><Principal id=\"Author\"><UserId>" + System.Security.SecurityElement.Escape(user) + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n" +
+                "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority>" +
+                "<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings></Settings>\n" +
+                "  <Actions Context=\"Author\"><Exec><Command>" + esc + "</Command></Exec></Actions>\n" +
+                "</Task>\n";
+            string tmp = Path.Combine(Path.GetTempPath(), "cwm_task.xml");
+            try
+            {
+                File.WriteAllText(tmp, xml, Encoding.Unicode);
+                int code = RunSchtasks("/create /tn " + TaskName + " /xml \"" + tmp + "\" /f");
+                if (code != 0) Util.Log("创建开机自启计划任务失败，退出码 " + code);
+            }
+            catch (Exception ex) { Util.Log("创建开机自启计划任务失败: " + ex); }
+            finally { try { File.Delete(tmp); } catch { } }
+        }
+
+        static int RunSchtasks(string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args)
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                using (var p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd();
+                    p.WaitForExit(10000);
+                    return p.ExitCode;
+                }
+            }
+            catch { return -1; }
         }
 
         protected override void ExitThreadCore()
         {
             hooks.Dispose();
+            prefetch.Stop();
+            tvLocator.Dispose();
             if (hotkey != null) hotkey.Dispose();
             mru.Dispose();
             tray.Visible = false;
