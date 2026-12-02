@@ -768,7 +768,7 @@ namespace ClaudeWindowManager
         void Begin(bool shift, bool stickyMode, bool atCursor)
         {
             sticky = stickyMode;
-            form.Footer = stickyMode ? "打开系统任务视图（虚拟桌面）· 再按一次 Win+Tab 也行" : null;
+            form.Footer = stickyMode ? "点击此处打开系统任务视图（虚拟桌面）· 再按一次 Win+Tab 也行" : null;
             IntPtr fg = Native.GetForegroundWindow();
             fgAtBegin = fg;
             IntPtr fgRoot = fg == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(fg, Native.GA_ROOTOWNER);
@@ -1683,7 +1683,7 @@ namespace ClaudeWindowManager
             if (Program.IsAdmin && RunAsAdminSetting && RunKeyExists()) SetStartup(true);
             miStartup = new ToolStripMenuItem("开机自动启动") { Checked = IsStartup() };
             miStartup.Click += (s, e) => { SetStartup(!IsStartup()); miStartup.Checked = IsStartup(); };
-            var miAdmin = new ToolStripMenuItem("以管理员身份运行（游戏里也能用）") { Checked = Program.IsAdmin };
+            var miAdmin = new ToolStripMenuItem("以管理员身份运行") { Checked = Program.IsAdmin };
             miAdmin.Click += (s, e) => ToggleAdmin();
             // 给没有标题栏的软件（比如 HMCL）用的入口：列出所有窗口，点一下切换置顶
             miPin = new ToolStripMenuItem("置顶窗口（Win+Ctrl+T）");
@@ -1735,7 +1735,7 @@ namespace ClaudeWindowManager
         void FillPinMenu()
         {
             miPin.DropDownItems.Clear();
-            miPin.DropDownItems.Add(new ToolStripMenuItem("切换当前窗口：Win+Ctrl+T" + (hotkey.Registered ? "" : "（被别的程序占用了）")) { Enabled = false });
+            miPin.DropDownItems.Add(new ToolStripMenuItem("切换当前窗口置顶：Win+Ctrl+T" + (hotkey.Registered ? "" : "（被别的程序占用了）")) { Enabled = false });
             miPin.DropDownItems.Add(new ToolStripSeparator());
             List<Win> wins;
             try { wins = WindowScanner.ScanWindows(new IntPtr[0]); } catch { wins = new List<Win>(); }
@@ -1765,7 +1765,7 @@ namespace ClaudeWindowManager
                 "  按住 Alt 时：Tab / Shift+Tab / 方向键 换选择，Esc 取消，也可以直接用鼠标点。\n\n" +
                 "· 标题栏右键：只弹出「置顶 / 取消置顶」。\n" +
                 "  想要原来的系统菜单（移动、大小……）就按住 Shift 再右键，或者按 Alt+空格。\n\n" +
-                "· 没有标题栏的软件（比如 HMCL）：选中它按 Win+Ctrl+T 切换置顶，\n" +
+                "· 软件没有标题栏？选中它按 Win+Ctrl+T 切换置顶，\n" +
                 "  或者右键托盘图标 →「置顶窗口」，在列表里点它（打勾的是已置顶的）。\n\n" +
                 "· Win+Tab / 任务栏的任务视图按钮：也打开小克的界面，松开不会关，点选或回车切换。\n" +
                 "  底部可以打开系统任务视图（虚拟桌面），再按一次 Win+Tab 也行。\n\n" +
